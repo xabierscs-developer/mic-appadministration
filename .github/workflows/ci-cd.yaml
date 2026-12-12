@@ -1,0 +1,90 @@
+# CI/CD: PR -> tests + calidad; develop -> build + deploy PRE; main / tag vX.Y.Z -> build, PRE, aprobación manual, PRO.
+# Los workflows reutilizables viven en app-hub y se referencian por rama (@develop). Cuando estén estables,
+# fíjalos a un tag inmutable (p. ej. @v1.0.0) o a un SHA de commit.
+name: ci-cd
+on:
+  pull_request:
+  push:
+    branches: [develop, main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - run: mvn -B verify
+      - name: Build application image
+        run: docker build -t app-hub/mic-appadministration:ci .
+      - name: Smoke test del contenedor (perfil dev)
+        run: |
+          docker run -d --name mic -p 127.0.0.1:8090:8090 -p 127.0.0.1:8092:8092 \
+            -e SPRING_PROFILES_ACTIVE=dev -e SERVER_ADDRESS=0.0.0.0 \
+            app-hub/mic-appadministration:ci
+          ok=0
+          for _ in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:8092/actuator/health/readiness | grep -q '"UP"'; then ok=1; break; fi
+            sleep 2
+          done
+          if [ "$ok" != 1 ]; then docker logs mic; echo "readiness no alcanzó UP"; exit 1; fi
+          code="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8090/api/administration/v1/session \
+            -H 'Origin: http://localhost:5173' -H 'Content-Type: application/json' \
+            -d '{"password":"dev-password-change-me"}')"
+          echo "login dev -> $code"
+          [[ "$code" =~ ^2 ]] || { docker logs mic; exit 1; }
+      - name: Logs del contenedor
+        if: failure()
+        run: docker logs mic || true
+      - name: Parar contenedor
+        if: always()
+        run: docker rm -f mic || true
+  quality:
+    uses: xabierscs-developer/app-hub/.github/workflows/quality.yaml@develop
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    with:
+      codeql-language: java-kotlin
+
+  image:
+    needs: [test, quality]
+    if: github.event_name == 'push'
+    uses: xabierscs-developer/app-hub/.github/workflows/build-image.yaml@develop
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    with:
+      image-name: ghcr.io/xabierscs-developer/mic-appadministration
+
+  # El entorno `production` exige aprobación manual (Required reviewers); el despliegue comprueba y revierte si falla.
+  deploy-pro:
+    needs: [image]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    uses: xabierscs-developer/app-hub/.github/workflows/deploy.yaml@develop
+    permissions:
+      contents: read
+    with:
+      app: appadministration
+      env: pro
+      images: ${{ needs.image.outputs.image }}
+    secrets:
+      TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+      TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+      DEPLOY_TOKEN_PRO: ${{ secrets.DEPLOY_TOKEN_PRO }}
+      HUB_READ_TOKEN: ${{ secrets.HUB_READ_TOKEN }}

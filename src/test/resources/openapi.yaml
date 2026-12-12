@@ -1,0 +1,2056 @@
+openapi: 3.0.3
+info:
+  title: Administración de aplicaciones
+  version: 1.3.0
+  description: |
+    Contrato compartido por mic-appadministration y spa-appadministration.
+    Cada despliegue pertenece a una aplicación y un entorno independiente.
+    Las acciones conservan los volúmenes de datos. Se requiere una sesión de
+    administración válida y protección CSRF para las escrituras.
+
+    Cambios en 1.3.0 (solo aditivos): `POST /session` acepta `username` opcional (defecto
+    `admin`); el token CI (`deployToken`) puede además consultar la operación y llamar a
+    `rollback` con el scope del entorno; el webhook de Alertmanager admite
+    `Authorization: Bearer` como alternativa a `X-Signature`; `Operation.rolledBackTo`.
+servers:
+  - url: /api/administration/v1
+security:
+  - adminSession: []
+paths:
+  /session:
+    post:
+      operationId: loginAdministrator
+      summary: Abrir una sesión de administración de ocho horas
+      description: |
+        Requiere Origin igual al origen público configurado. Sin `username` se autentica el
+        administrador inicial `admin`, cuya contraseña se configura en el servidor; con
+        `username` se autentica ese usuario de `/users` (multiusuario). Devuelve la cookie admin_session.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [password]
+              properties:
+                username:
+                  type: string
+                  default: admin
+                  description: Opcional (añadido en 1.3.0); ausente = admin
+                password:
+                  type: string
+                  format: password
+      responses:
+        '200':
+          description: Sesión abierta con cookie HttpOnly, SameSite=Strict y Secure en HTTPS
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          description: Cinco intentos fallidos por dirección de conexión durante un minuto
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    get:
+      operationId: getAdministratorSession
+      summary: Recuperar la sesión actual y su token CSRF
+      responses:
+        '200':
+          description: Sesión actual
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      operationId: logoutAdministrator
+      summary: Cerrar la sesión y borrar la cookie
+      description: Requiere Origin igual al origen público configurado.
+      parameters:
+        - name: X-CSRF-Token
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Sesión cerrada
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /apps:
+    get:
+      operationId: listApplications
+      summary: Listar aplicaciones con sus despliegues PRE y PRO
+      responses:
+        '200':
+          description: Catálogo de aplicaciones administrables
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Application'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /apps/{appId}/environments/{environment}:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+      - $ref: '#/components/parameters/Environment'
+    get:
+      operationId: getDeployment
+      summary: Consultar el estado observado de un despliegue
+      responses:
+        '200':
+          description: Estado del despliegue
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Deployment'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /apps/{appId}/environments/{environment}/operations:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+      - $ref: '#/components/parameters/Environment'
+    post:
+      operationId: createDeploymentOperation
+      summary: Arrancar, parar, reiniciar o apagar un despliegue
+      description: |
+        La operación se ejecuta en segundo plano. Solo se permite una operación
+        activa por despliegue. Idempotency-Key identifica un intento lógico y
+        sus reintentos durante al menos 24 horas, dentro del mismo administrador
+        y despliegue. Repetir clave y cuerpo devuelve la misma operación.
+        Reutilizar la clave con otro cuerpo devuelve 409. La comprobación de
+        idempotencia precede a la comprobación de operación activa.
+        El servidor registra el administrador autenticado que solicita la acción.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: X-CSRF-Token
+          in: header
+          required: true
+          description: Token vinculado a la sesión de administración
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OperationRequest'
+      responses:
+        '202':
+          description: Operación aceptada o recuperada por idempotencia
+          headers:
+            Location:
+              description: URL de consulta de la operación
+              schema:
+                type: string
+                format: uri-reference
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operation'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Operación activa, estado incompatible con la acción o clave de idempotencia reutilizada con otro cuerpo
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /apps/{appId}/environments/{environment}/operations/{operationId}:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+      - $ref: '#/components/parameters/Environment'
+      - name: operationId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getDeploymentOperation
+      summary: Consultar el resultado de una operación del despliegue
+      description: |
+        Es la URL devuelta en `Location` por las operaciones aceptadas. Autenticable con sesión
+        o con el token bearer `deployToken` (desde 1.3.0), que solo puede consultar operaciones
+        de despliegues de su scope (`release:pre` / `release:pro`) y de su lista `deploymentIds`.
+      x-required-role: viewer (o token CI con scope del entorno)
+      security:
+        - adminSession: []
+        - deployToken: []
+      responses:
+        '200':
+          description: Progreso o resultado final de la operación
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /applications:
+    get:
+      operationId: listCatalogApplications
+      summary: Catálogo de aplicaciones con entornos, versión desplegada, salud y dependencias
+      x-required-role: viewer
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - name: q
+          in: query
+          description: Filtro por id o nombre
+          schema: {type: string, maxLength: 100}
+        - name: environment
+          in: query
+          schema: {$ref: '#/components/schemas/Environment'}
+      responses:
+        '200':
+          description: Página de aplicaciones
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogApplicationPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /applications/{app}:
+    parameters:
+      - $ref: '#/components/parameters/App'
+    get:
+      operationId: getCatalogApplication
+      summary: Detalle de una aplicación del catálogo
+      x-required-role: viewer
+      responses:
+        '200':
+          description: Aplicación
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogApplication'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /applications/{app}/dependencies:
+    parameters:
+      - $ref: '#/components/parameters/App'
+    get:
+      operationId: getApplicationDependencies
+      summary: Dependencias directas, transitivas, dependientes y orden de arranque/parada
+      description: startOrder es un orden topológico por niveles (las dependencias primero); stopOrder es su inverso. Los miembros de un mismo nivel pueden arrancar en paralelo.
+      x-required-role: viewer
+      parameters:
+        - name: environment
+          in: query
+          required: true
+          schema: {$ref: '#/components/schemas/Environment'}
+      responses:
+        '200':
+          description: Grafo de dependencias
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DependencyGraph'}
+              example:
+                app: app-b
+                environment: pro
+                dependsOn: [{app: shared-postgres, environment: pro, required: true}]
+                dependents: []
+                startOrder: [[shared-postgres:pro], [app-b:pro]]
+                stopOrder: [[app-b:pro], [shared-postgres:pro]]
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /deployments/{id}/pause:
+    parameters:
+      - $ref: '#/components/parameters/DeploymentId'
+    post:
+      operationId: pauseDeployment
+      summary: Pausar (congelar) los contenedores de un despliegue
+      description: Solo si capabilities.pause es true; en otro caso 409. Operación asíncrona con Idempotency-Key.
+      x-required-role: operator (PRE) / admin (PRO)
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/CsrfToken'
+      responses:
+        '202': {$ref: '#/components/responses/OperationAccepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /deployments/{id}/unpause:
+    parameters:
+      - $ref: '#/components/parameters/DeploymentId'
+    post:
+      operationId: unpauseDeployment
+      summary: Reanudar un despliegue pausado
+      x-required-role: operator (PRE) / admin (PRO)
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/CsrfToken'
+      responses:
+        '202': {$ref: '#/components/responses/OperationAccepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /environments:
+    get:
+      operationId: listEnvironments
+      summary: Estado de PRE y PRO con recursos consumidos
+      x-required-role: viewer
+      responses:
+        '200':
+          description: Estado de los entornos
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/EnvironmentStatus'}
+              example:
+                - {environment: pre, state: inactive, activeServices: 0, memoryBytes: 0, cpuPercent: 0}
+                - {environment: pro, state: active, activeServices: 12, memoryBytes: 3221225472, cpuPercent: 14.2}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /environments/pre/activate:
+    post:
+      operationId: activatePreEnvironment
+      summary: Encender el entorno PRE (proxy y servicios marcados)
+      description: Arranca el proxy PRE y los servicios marcados respetando el orden de dependencias. ttlMinutes opcional programa el auto-apagado; sin él PRE queda encendido hasta desactivarlo.
+      x-required-role: operator
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/CsrfToken'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ActivateEnvironmentRequest'}
+            example: {ttlMinutes: 240}
+      responses:
+        '202': {$ref: '#/components/responses/OperationAccepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /environments/pre/deactivate:
+    post:
+      operationId: deactivatePreEnvironment
+      summary: Apagar el entorno PRE conservando volúmenes
+      x-required-role: operator
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/CsrfToken'
+      responses:
+        '202': {$ref: '#/components/responses/OperationAccepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /deployments/{id}/releases:
+    parameters:
+      - $ref: '#/components/parameters/DeploymentId'
+    post:
+      operationId: createRelease
+      summary: Desplegar una imagen por digest (uso principal de CI)
+      description: |
+        Despliega la imagen indicada, inmutable por digest. Autenticable con sesión+CSRF
+        o con el token bearer `deployToken`, que necesita el scope `release:pre` o
+        `release:pro` según el entorno del despliegue (endpoints admitidos por el token CI: ver
+        `securitySchemes.deployToken`). Idempotency-Key obligatorio: repetir clave y cuerpo
+        devuelve la misma operación. `Location` apunta a `getDeploymentOperation`.
+      x-required-role: deployer (o token CI con scope del entorno)
+      security:
+        - adminSession: []
+        - deployToken: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - name: X-CSRF-Token
+          in: header
+          required: false
+          description: Obligatorio con sesión de panel; no se usa con deployToken
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReleaseRequest'}
+            example:
+              image: ghcr.io/acme/libreria@sha256:3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081920
+              gitSha: 9fceb02d0ae598e95dc970b74767f19372d61af8
+              ref: refs/heads/main
+              runUrl: https://github.com/acme/libreria/actions/runs/123456789
+      responses:
+        '202':
+          description: Release aceptada; despliegue asíncrono
+          headers:
+            Location:
+              description: URL de consulta de la operación
+              schema: {type: string, format: uri-reference}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Operation'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      operationId: listReleases
+      summary: Historial de releases paginado (más recientes primero)
+      x-required-role: viewer
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Página de releases
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReleasePage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /deployments/{id}/rollback:
+    parameters:
+      - $ref: '#/components/parameters/DeploymentId'
+    post:
+      operationId: rollbackDeployment
+      summary: Volver a una release concreta o a la anterior
+      description: |
+        Sin releaseId se vuelve al digest anterior (previousImage de la release vigente). Devuelve 409
+        si no hay release anterior o hay una operación activa. Desde 1.3.0 también admite el token
+        bearer `deployToken` con el scope del entorno (sin CSRF); `Location` apunta a `getDeploymentOperation`.
+      x-required-role: deployer (o token CI con scope del entorno)
+      security:
+        - adminSession: []
+        - deployToken: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - name: X-CSRF-Token
+          in: header
+          required: false
+          description: Obligatorio con sesión de panel; no se usa con deployToken
+          schema: {type: string}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RollbackRequest'}
+      responses:
+        '202': {$ref: '#/components/responses/OperationAccepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /deployments/{id}/health:
+    parameters:
+      - $ref: '#/components/parameters/DeploymentId'
+    get:
+      operationId: getDeploymentHealth
+      summary: Comprobaciones de salud con detalle
+      x-required-role: viewer
+      responses:
+        '200':
+          description: Salud agregada y checks
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HealthReport'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /deployments/{id}/versions:
+    parameters:
+      - $ref: '#/components/parameters/DeploymentId'
+    get:
+      operationId: listDeploymentVersions
+      summary: Versiones disponibles (desplegadas antes) con la vigente marcada
+      x-required-role: viewer
+      responses:
+        '200':
+          description: Versiones conocidas
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/VersionInfo'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /deployments/{id}/logs:
+    parameters:
+      - $ref: '#/components/parameters/DeploymentId'
+    get:
+      operationId: streamDeploymentLogs
+      summary: Logs en tiempo real (Server-Sent Events)
+      description: |
+        Flujo text/event-stream. Cada evento `log` lleva un JSON LogEntry en `data`;
+        se envía `heartbeat` cada 15 s. `id` es un cursor reanudable con Last-Event-ID.
+      x-required-role: viewer
+      parameters:
+        - $ref: '#/components/parameters/LogTail'
+        - $ref: '#/components/parameters/LogSince'
+        - $ref: '#/components/parameters/LogService'
+        - $ref: '#/components/parameters/LogLevel'
+        - name: Last-Event-ID
+          in: header
+          schema: {type: string}
+      responses:
+        '200':
+          description: Flujo SSE
+          content:
+            text/event-stream:
+              schema: {type: string}
+              example: "id: 1734000000-1\nevent: log\ndata: {\"ts\":\"2026-12-12T10:00:00Z\",\"service\":\"app\",\"level\":\"info\",\"message\":\"Started\"}\n\n"
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /deployments/{id}/logs/snapshot:
+    parameters:
+      - $ref: '#/components/parameters/DeploymentId'
+    get:
+      operationId: getDeploymentLogs
+      summary: Logs sin streaming (instantánea JSON)
+      x-required-role: viewer
+      parameters:
+        - $ref: '#/components/parameters/LogTail'
+        - $ref: '#/components/parameters/LogSince'
+        - $ref: '#/components/parameters/LogService'
+        - $ref: '#/components/parameters/LogLevel'
+      responses:
+        '200':
+          description: Líneas de log
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/LogEntry'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /events:
+    get:
+      operationId: streamEvents
+      summary: Eventos en tiempo real del panel (SSE)
+      description: |
+        Flujo text/event-stream. Tipos de evento: operation.updated, deployment.status,
+        alert.fired, alert.resolved, environment.changed. `data` es un JSON PanelEvent.
+        Se envía `heartbeat` cada 15 s. Reanudable con Last-Event-ID. Solo se emiten
+        eventos de los entornos a los que el usuario tiene acceso.
+      x-required-role: viewer
+      parameters:
+        - name: types
+          in: query
+          description: Lista separada por comas para filtrar tipos
+          schema: {type: string, example: 'operation.updated,alert.fired'}
+        - name: Last-Event-ID
+          in: header
+          schema: {type: string}
+      responses:
+        '200':
+          description: Flujo SSE
+          content:
+            text/event-stream:
+              schema: {type: string}
+              example: "id: 42\nevent: deployment.status\ndata: {\"type\":\"deployment.status\",\"occurredAt\":\"2026-12-12T10:00:00Z\",\"data\":{\"deploymentId\":\"app-b:pro\",\"state\":\"running\"}}\n\n"
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /metrics/host:
+    get:
+      operationId: getHostMetrics
+      summary: Métricas actuales del servidor físico
+      description: Los campos que dependen del hardware son nullable y llevan available=false cuando no están disponibles.
+      x-required-role: viewer
+      responses:
+        '200':
+          description: Métricas del host
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HostMetrics'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /metrics/host/series:
+    get:
+      operationId: getHostMetricSeries
+      summary: Serie temporal de una métrica del host
+      x-required-role: viewer
+      parameters:
+        - name: metric
+          in: query
+          required: true
+          schema: {type: string, enum: [cpu, memory, disk, temperature, network-rx, network-tx, power]}
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - $ref: '#/components/parameters/Step'
+      responses:
+        '200':
+          description: Serie temporal
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MetricSeries'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /metrics/deployments/{id}:
+    parameters:
+      - $ref: '#/components/parameters/DeploymentId'
+    get:
+      operationId: getDeploymentMetrics
+      summary: CPU, memoria y red por contenedor
+      x-required-role: viewer
+      responses:
+        '200':
+          description: Métricas por contenedor
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeploymentMetrics'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /metrics/deployments/{id}/series:
+    parameters:
+      - $ref: '#/components/parameters/DeploymentId'
+    get:
+      operationId: getDeploymentMetricSeries
+      summary: Serie temporal de una métrica de un despliegue
+      x-required-role: viewer
+      parameters:
+        - name: metric
+          in: query
+          required: true
+          schema: {type: string, enum: [cpu, memory, network-rx, network-tx]}
+        - name: service
+          in: query
+          schema: {type: string}
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - $ref: '#/components/parameters/Step'
+      responses:
+        '200':
+          description: Serie temporal
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MetricSeries'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /alerts:
+    get:
+      operationId: listAlerts
+      summary: Alertas activas o histórico
+      x-required-role: viewer
+      parameters:
+        - name: status
+          in: query
+          schema: {type: string, enum: [firing, resolved, all], default: firing}
+        - name: severity
+          in: query
+          schema: {$ref: '#/components/schemas/AlertSeverity'}
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Página de alertas
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AlertPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /alerts/webhook/alertmanager:
+    post:
+      operationId: receiveAlertmanagerWebhook
+      summary: Entrada de Alertmanager autenticada con secreto compartido
+      description: |
+        Sin sesión ni CSRF. Se autentica con UNO de estos dos mecanismos, ambos con el mismo
+        secreto compartido:
+        - `X-Signature: sha256=<hex>`, HMAC-SHA256 del cuerpo crudo (emisores que pueden firmar).
+        - `Authorization: Bearer <secreto>` (desde 1.3.0). Alertmanager no puede firmar el cuerpo;
+          usa `http_config.authorization.credentials_file`. Solo válido sobre la red interna/TLS
+          y comparado en tiempo constante.
+        Credencial ausente o inválida devuelve 401. Cuerpo en formato webhook v4 de Alertmanager.
+      x-required-role: firma HMAC o bearer con el secreto compartido
+      security:
+        - alertmanagerSignature: []
+        - alertmanagerBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AlertmanagerPayload'}
+      responses:
+        '204':
+          description: Aceptado
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /notification-channels:
+    get:
+      operationId: listNotificationChannels
+      summary: Listar canales de notificación (secretos enmascarados)
+      x-required-role: admin
+      responses:
+        '200':
+          description: Canales
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/NotificationChannel'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      operationId: createNotificationChannel
+      summary: Crear un canal de notificación
+      x-required-role: admin
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NotificationChannelInput'}
+            example: {name: Móvil, type: ntfy, enabled: true, minSeverity: warning, config: {url: 'https://ntfy.example.ts.net', topic: appadmin}}
+      responses:
+        '201':
+          description: Canal creado
+          headers:
+            Location:
+              schema: {type: string, format: uri-reference}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NotificationChannel'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /notification-channels/{channelId}:
+    parameters:
+      - $ref: '#/components/parameters/ChannelId'
+    get:
+      operationId: getNotificationChannel
+      summary: Consultar un canal
+      x-required-role: admin
+      responses:
+        '200':
+          description: Canal
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NotificationChannel'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    patch:
+      operationId: updateNotificationChannel
+      summary: Modificar un canal (merge parcial)
+      x-required-role: admin
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NotificationChannelPatch'}
+      responses:
+        '200':
+          description: Canal actualizado
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NotificationChannel'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    delete:
+      operationId: deleteNotificationChannel
+      summary: Eliminar un canal
+      x-required-role: admin
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+      responses:
+        '204':
+          description: Eliminado
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /notification-channels/{channelId}/test:
+    parameters:
+      - $ref: '#/components/parameters/ChannelId'
+    post:
+      operationId: testNotificationChannel
+      summary: Enviar una notificación de prueba
+      x-required-role: admin
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+      responses:
+        '200':
+          description: Resultado del envío de prueba
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NotificationTestResult'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /audit:
+    get:
+      operationId: listAuditEvents
+      summary: Auditoría (solo lectura, paginada por cursor)
+      x-required-role: admin
+      parameters:
+        - name: actor
+          in: query
+          schema: {type: string}
+        - name: action
+          in: query
+          schema: {type: string, example: deployment.release}
+        - name: resource
+          in: query
+          description: Recurso, p. ej. deployment:app-b:pro
+          schema: {type: string}
+        - name: from
+          in: query
+          schema: {type: string, format: date-time}
+        - name: to
+          in: query
+          schema: {type: string, format: date-time}
+        - name: result
+          in: query
+          schema: {type: string, enum: [success, failure, denied]}
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Página de eventos de auditoría
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AuditPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /host/operations:
+    post:
+      operationId: createHostOperation
+      summary: Operación acotada sobre el servidor físico
+      description: |
+        Enum cerrado; nunca ejecuta comandos libres. Requiere rol admin, sesión reciente,
+        reautenticación (`reauthPassword` en el cuerpo) y confirmación explícita
+        (`confirm` debe ser igual al nombre de la operación). Siempre auditada.
+        Solo una operación de host activa a la vez. reboot y shutdown interrumpen la API.
+      x-required-role: admin
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/CsrfToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/HostOperationRequest'}
+            example: {operation: docker-prune, confirm: docker-prune, reauthPassword: 'correct-horse-battery'}
+      responses:
+        '202':
+          description: Operación aceptada
+          headers:
+            Location:
+              schema: {type: string, format: uri-reference}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HostOperation'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401':
+          description: Sesión ausente o reautenticación incorrecta
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '429':
+          description: Demasiados intentos de reautenticación
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+  /host/operations/{operationId}:
+    parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    get:
+      operationId: getHostOperation
+      summary: Consultar una operación de host
+      x-required-role: admin
+      responses:
+        '200':
+          description: Estado de la operación
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HostOperation'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /me:
+    get:
+      operationId: getCurrentUser
+      summary: Usuario actual, rol y permisos por entorno
+      x-required-role: viewer
+      responses:
+        '200':
+          description: Perfil
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /users:
+    get:
+      operationId: listUsers
+      summary: Listar usuarios
+      x-required-role: admin
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Página de usuarios
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UserPage'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      operationId: createUser
+      summary: Crear un usuario
+      x-required-role: admin
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UserCreate'}
+      responses:
+        '201':
+          description: Usuario creado
+          headers:
+            Location:
+              schema: {type: string, format: uri-reference}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /users/{userId}:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+    get:
+      operationId: getUser
+      summary: Consultar un usuario
+      x-required-role: admin
+      responses:
+        '200':
+          description: Usuario
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    patch:
+      operationId: updateUser
+      summary: Cambiar rol, permisos, contraseña o desactivar un usuario
+      description: No se puede degradar ni desactivar al último admin (409).
+      x-required-role: admin
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UserPatch'}
+      responses:
+        '200':
+          description: Usuario actualizado
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /ci-tokens:
+    get:
+      operationId: listCiTokens
+      summary: Listar tokens CI (sin secreto)
+      x-required-role: admin
+      responses:
+        '200':
+          description: Tokens
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/CiToken'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      operationId: createCiToken
+      summary: Crear un token CI
+      description: El secreto solo se devuelve en esta respuesta y no puede recuperarse después.
+      x-required-role: admin
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CiTokenCreate'}
+            example: {name: github-actions-libreria, scopes: ['release:pre', 'release:pro'], expiresAt: '2027-06-01T00:00:00Z', deploymentIds: ['libreria:pre']}
+      responses:
+        '201':
+          description: Token creado
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CiTokenCreated'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /ci-tokens/{tokenId}:
+    parameters:
+      - name: tokenId
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    delete:
+      operationId: revokeCiToken
+      summary: Revocar un token CI (inmediato e irreversible)
+      x-required-role: admin
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
+      responses:
+        '204':
+          description: Revocado
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /backups:
+    get:
+      operationId: getBackupStatus
+      summary: Estado del último backup y antigüedad
+      x-required-role: viewer
+      responses:
+        '200':
+          description: Estado de backups
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BackupStatus'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /backups/run:
+    post:
+      operationId: runBackup
+      summary: Lanzar un backup (atajo de host operation run-backup)
+      description: Equivale a POST /host/operations con operation=run-backup, con los mismos requisitos (admin, reauthPassword, confirm=run-backup) y auditoría.
+      x-required-role: admin
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/CsrfToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BackupRunRequest'}
+      responses:
+        '202':
+          description: Operación aceptada
+          headers:
+            Location:
+              schema: {type: string, format: uri-reference}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HostOperation'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+components:
+  securitySchemes:
+    deployToken:
+      type: http
+      scheme: bearer
+      description: |
+        Token CI de larga duración con scopes por entorno: `release:pre` y `release:pro`.
+        Desde 1.3.0 autoriza EXACTAMENTE estos tres endpoints, solo sobre despliegues del entorno
+        cubierto por el scope (y de `deploymentIds` si el token lo restringe):
+        - `POST /deployments/{id}/releases` (createRelease, equivale a rol deployer)
+        - `POST /deployments/{id}/rollback` (rollbackDeployment, equivale a rol deployer)
+        - `GET /apps/{appId}/environments/{environment}/operations/{operationId}` (getDeploymentOperation, equivale a viewer)
+        Cualquier otro endpoint o entorno devuelve 403. No requiere CSRF. Se crea con POST /ci-tokens.
+    alertmanagerBearer:
+      type: http
+      scheme: bearer
+      description: El secreto compartido del webhook de Alertmanager enviado como bearer (alternativa a X-Signature).
+    alertmanagerSignature:
+      type: apiKey
+      in: header
+      name: X-Signature
+      description: sha256=<HMAC-SHA256 hex del cuerpo con el secreto compartido>
+    adminSession:
+      type: apiKey
+      in: cookie
+      name: admin_session
+      description: Sesión de administrador mediante cookie Secure, HttpOnly y SameSite=Strict
+  parameters:
+    App:
+      name: app
+      in: path
+      required: true
+      schema: {type: string, pattern: '^[a-z0-9]+(?:-[a-z0-9]+)*$', example: libreria}
+    DeploymentId:
+      name: id
+      in: path
+      required: true
+      description: Identificador de despliegue con formato `{appId}:{environment}`
+      schema: {type: string, pattern: '^[a-z0-9]+(?:-[a-z0-9]+)*:(pre|pro)$', example: 'libreria:pro'}
+    ChannelId:
+      name: channelId
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    UserId:
+      name: userId
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Identifica un intento lógico; mismas reglas que createDeploymentOperation
+      schema: {type: string, format: uuid}
+    CsrfToken:
+      name: X-CSRF-Token
+      in: header
+      required: true
+      description: Token vinculado a la sesión de administración
+      schema: {type: string, minLength: 1}
+    Limit:
+      name: limit
+      in: query
+      schema: {type: integer, minimum: 1, maximum: 200, default: 50}
+    Cursor:
+      name: cursor
+      in: query
+      description: Cursor opaco devuelto en nextCursor de la página anterior
+      schema: {type: string, maxLength: 512}
+    LogTail:
+      name: tail
+      in: query
+      description: Número de líneas finales a devolver
+      schema: {type: integer, minimum: 0, maximum: 5000, default: 200}
+    LogSince:
+      name: since
+      in: query
+      description: Fecha-hora RFC 3339 o duración relativa (p. ej. 15m)
+      schema: {type: string, example: 15m}
+    LogService:
+      name: service
+      in: query
+      schema: {type: string, example: app}
+    LogLevel:
+      name: level
+      in: query
+      description: Nivel mínimo
+      schema: {type: string, enum: [debug, info, warn, error]}
+    From:
+      name: from
+      in: query
+      required: true
+      schema: {type: string, format: date-time}
+    To:
+      name: to
+      in: query
+      required: true
+      schema: {type: string, format: date-time}
+    Step:
+      name: step
+      in: query
+      required: true
+      description: Paso en segundos; el servidor limita a 11000 puntos por serie (400 si se excede)
+      schema: {type: integer, minimum: 5, maximum: 86400, example: 60}
+    AppId:
+      name: appId
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: '^[a-z0-9]+(?:-[a-z0-9]+)*$'
+        example: libreria
+    Environment:
+      name: environment
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Environment'
+  schemas:
+    Session:
+      type: object
+      required: [user, csrfToken]
+      properties:
+        user:
+          type: string
+          example: admin
+        csrfToken:
+          type: string
+    Environment:
+      type: string
+      enum: [pre, pro]
+    Application:
+      type: object
+      required: [id, name, deployments]
+      properties:
+        id:
+          type: string
+          example: libreria
+        name:
+          type: string
+          example: Librería Punto Aparte
+        deployments:
+          type: array
+          items:
+            $ref: '#/components/schemas/Deployment'
+    Deployment:
+      type: object
+      required: [appId, environment, state, services, observedAt]
+      properties:
+        activeOperationId:
+          type: string
+          format: uuid
+          description: Operación en cola o en ejecución, si existe
+        appId:
+          type: string
+        environment:
+          $ref: '#/components/schemas/Environment'
+        state:
+          type: string
+          description: running con todos los servicios saludables, stopped con todos detenidos, degraded con estado parcial o unhealthy, unknown si no se puede observar
+          enum: [running, stopped, degraded, unknown]
+        services:
+          type: array
+          items:
+            type: object
+            required: [name, state]
+            properties:
+              name:
+                type: string
+                example: app
+              state:
+                type: string
+                enum: [running, starting, stopped, unhealthy, unknown]
+        observedAt:
+          type: string
+          format: date-time
+        capabilities:
+          $ref: '#/components/schemas/DeploymentCapabilities'
+        image:
+          type: string
+          description: Imagen vigente por digest, si se conoce
+          nullable: true
+    OperationRequest:
+      type: object
+      additionalProperties: false
+      required: [action]
+      properties:
+        action:
+          type: string
+          enum: [start, stop, restart, shutdown]
+          description: |
+            start arranca todos los servicios del entorno y espera su salud.
+            stop detiene únicamente la aplicación y mantiene MySQL activo.
+            restart reinicia la aplicación y espera su salud, con MySQL saludable.
+            shutdown detiene la aplicación y MySQL conservando los volúmenes.
+            start, stop y shutdown aceptan estados ya alcanzados como éxito.
+            restart exige que la aplicación esté arrancada, en otro caso devuelve 409.
+    Operation:
+      type: object
+      required: [id, appId, environment, action, status, requestedBy, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        appId:
+          type: string
+        environment:
+          $ref: '#/components/schemas/Environment'
+        action:
+          type: string
+          enum: [start, stop, restart, shutdown, pause, unpause, release, rollback, activate, deactivate]
+          description: Los valores pause, unpause, release, rollback, activate y deactivate se añaden en 1.2.0; los clientes deben tolerar valores desconocidos.
+        releaseId:
+          type: string
+          format: uuid
+          description: Release asociada cuando action es release o rollback
+        status:
+          type: string
+          description: Transición de queued a running y después succeeded o failed. Un fallo parcial o tiempo agotado termina en failed y permite consultar el estado observado.
+          enum: [queued, running, succeeded, failed]
+        requestedBy:
+          type: string
+          description: Identificador del administrador autenticado
+        createdAt:
+          type: string
+          format: date-time
+        finishedAt:
+          type: string
+          format: date-time
+          description: Presente cuando el estado es succeeded o failed
+        error:
+          $ref: '#/components/schemas/Problem'
+        rolledBackTo:
+          type: string
+          description: |
+            Añadido en 1.3.0. Presente en una operación `failed` cuando el executor ya revirtió
+            automáticamente el despliegue a esta imagen (digest). Si una operación `failed` no lo
+            incluye, el despliegue NO se ha revertido y el cliente puede pedir `rollback`.
+    Role:
+      type: string
+      enum: [viewer, operator, deployer, admin]
+      description: Jerarquía viewer < operator < deployer < admin. operator gestiona ciclo de vida; deployer además publica y revierte releases; admin todo, incluido host, usuarios, tokens y auditoría.
+    Page:
+      type: object
+      required: [items]
+      properties:
+        nextCursor:
+          type: string
+          nullable: true
+          description: null o ausente si no hay más páginas
+    DeploymentCapabilities:
+      type: object
+      required: [start, stop, restart, pause, rollback]
+      properties:
+        start: {type: boolean}
+        stop: {type: boolean}
+        restart: {type: boolean}
+        pause: {type: boolean, description: Falso si el despliegue no admite pausa (p. ej. contenedores con estado externo)}
+        rollback: {type: boolean}
+    DependencyRef:
+      type: object
+      required: [app, environment]
+      properties:
+        app: {type: string, example: shared-postgres}
+        environment: {$ref: '#/components/schemas/Environment'}
+        required: {type: boolean, default: true}
+    CatalogDeployment:
+      type: object
+      required: [id, environment, state, health, observedAt]
+      properties:
+        id: {type: string, example: 'libreria:pro'}
+        environment: {$ref: '#/components/schemas/Environment'}
+        state: {type: string, enum: [running, stopped, degraded, paused, unknown]}
+        health: {$ref: '#/components/schemas/HealthStatus'}
+        version: {type: string, nullable: true, description: 'Etiqueta o semver, si existe'}
+        imageDigest: {type: string, nullable: true, pattern: '^sha256:[a-f0-9]{64}$'}
+        deployedAt: {type: string, format: date-time, nullable: true}
+        capabilities: {$ref: '#/components/schemas/DeploymentCapabilities'}
+        activeOperationId: {type: string, format: uuid}
+        observedAt: {type: string, format: date-time}
+    CatalogApplication:
+      type: object
+      required: [id, name, deployments, dependsOn]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        repository: {type: string, nullable: true, format: uri}
+        dependsOn:
+          type: array
+          items: {$ref: '#/components/schemas/DependencyRef'}
+        deployments:
+          type: array
+          items: {$ref: '#/components/schemas/CatalogDeployment'}
+      example:
+        id: app-b
+        name: App B
+        dependsOn: [{app: shared-postgres, environment: pro, required: true}]
+        deployments:
+          - id: 'app-b:pro'
+            environment: pro
+            state: running
+            health: healthy
+            version: 1.4.2
+            imageDigest: 'sha256:3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081920'
+            deployedAt: '2026-12-10T09:00:00Z'
+            capabilities: {start: true, stop: true, restart: true, pause: true, rollback: true}
+            observedAt: '2026-12-12T10:00:00Z'
+    CatalogApplicationPage:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/CatalogApplication'}
+    DependencyGraph:
+      type: object
+      required: [app, environment, dependsOn, dependents, startOrder, stopOrder]
+      properties:
+        app: {type: string}
+        environment: {$ref: '#/components/schemas/Environment'}
+        dependsOn:
+          type: array
+          description: Dependencias transitivas
+          items: {$ref: '#/components/schemas/DependencyRef'}
+        dependents:
+          type: array
+          description: Aplicaciones que dependen de esta (avisar antes de parar)
+          items: {$ref: '#/components/schemas/DependencyRef'}
+        startOrder:
+          type: array
+          items:
+            type: array
+            items: {type: string, description: 'app:env'}
+        stopOrder:
+          type: array
+          items:
+            type: array
+            items: {type: string, description: 'app:env'}
+    HealthStatus:
+      type: string
+      enum: [healthy, unhealthy, degraded, unknown]
+    EnvironmentStatus:
+      type: object
+      required: [environment, state, activeServices]
+      properties:
+        environment: {$ref: '#/components/schemas/Environment'}
+        state: {type: string, enum: [active, inactive, activating, deactivating, unknown]}
+        activeServices: {type: integer, minimum: 0}
+        cpuPercent: {type: number, nullable: true}
+        memoryBytes: {type: integer, format: int64, nullable: true}
+        activatedAt: {type: string, format: date-time, nullable: true}
+        expiresAt: {type: string, format: date-time, nullable: true, description: Auto-apagado por TTL}
+        activeOperationId: {type: string, format: uuid}
+    ActivateEnvironmentRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        ttlMinutes:
+          type: integer
+          minimum: 5
+          maximum: 10080
+          description: Auto-apagado tras N minutos; ausente = sin TTL
+    ReleaseRequest:
+      type: object
+      additionalProperties: false
+      required: [image, gitSha, ref]
+      properties:
+        image:
+          type: string
+          pattern: '^[a-z0-9][a-z0-9./_-]*@sha256:[a-f0-9]{64}$'
+          description: Imagen por digest inmutable; tags como latest se rechazan con 400
+        gitSha: {type: string, pattern: '^[a-f0-9]{40}$'}
+        ref: {type: string, maxLength: 255, example: refs/heads/main}
+        runUrl: {type: string, format: uri, description: URL de la ejecución de CI}
+    RollbackRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        releaseId:
+          type: string
+          format: uuid
+          description: Release destino; ausente = release anterior
+        reason: {type: string, maxLength: 500}
+    Release:
+      type: object
+      required: [id, deploymentId, image, status, requestedBy, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        deploymentId: {type: string}
+        image: {type: string}
+        previousImage: {type: string, nullable: true, description: Digest anterior para rollback}
+        gitSha: {type: string, nullable: true}
+        ref: {type: string, nullable: true}
+        runUrl: {type: string, format: uri, nullable: true}
+        kind: {type: string, enum: [release, rollback], default: release}
+        status: {type: string, enum: [queued, running, succeeded, failed, rolled_back]}
+        requestedBy: {type: string, description: 'Usuario o token CI (p. ej. token:github-actions)'}
+        operationId: {type: string, format: uuid}
+        createdAt: {type: string, format: date-time}
+        finishedAt: {type: string, format: date-time, nullable: true}
+    ReleasePage:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/Release'}
+    VersionInfo:
+      type: object
+      required: [image, firstDeployedAt, current]
+      properties:
+        image: {type: string}
+        version: {type: string, nullable: true}
+        gitSha: {type: string, nullable: true}
+        firstDeployedAt: {type: string, format: date-time}
+        lastDeployedAt: {type: string, format: date-time, nullable: true}
+        releaseId: {type: string, format: uuid, description: Última release con esta imagen; usable en rollback}
+        current: {type: boolean}
+    HealthCheck:
+      type: object
+      required: [name, status]
+      properties:
+        name: {type: string, example: http-ready}
+        service: {type: string, nullable: true}
+        status: {$ref: '#/components/schemas/HealthStatus'}
+        detail: {type: string, nullable: true}
+        latencyMs: {type: integer, nullable: true}
+        checkedAt: {type: string, format: date-time}
+    HealthReport:
+      type: object
+      required: [deploymentId, status, checks, observedAt]
+      properties:
+        deploymentId: {type: string}
+        status: {$ref: '#/components/schemas/HealthStatus'}
+        checks:
+          type: array
+          items: {$ref: '#/components/schemas/HealthCheck'}
+        observedAt: {type: string, format: date-time}
+    LogEntry:
+      type: object
+      required: [ts, service, message]
+      properties:
+        ts: {type: string, format: date-time}
+        service: {type: string}
+        level: {type: string, enum: [debug, info, warn, error], nullable: true}
+        message: {type: string}
+    PanelEvent:
+      type: object
+      required: [type, occurredAt, data]
+      properties:
+        type: {type: string, enum: [operation.updated, deployment.status, alert.fired, alert.resolved, environment.changed]}
+        occurredAt: {type: string, format: date-time}
+        data:
+          description: operation.updated lleva Operation o HostOperation; deployment.status {deploymentId,state,health}; alert.* Alert; environment.changed EnvironmentStatus
+          oneOf:
+            - $ref: '#/components/schemas/Operation'
+            - $ref: '#/components/schemas/HostOperation'
+            - $ref: '#/components/schemas/Alert'
+            - $ref: '#/components/schemas/EnvironmentStatus'
+            - $ref: '#/components/schemas/DeploymentStatusEvent'
+    DeploymentStatusEvent:
+      type: object
+      required: [deploymentId, state]
+      properties:
+        deploymentId: {type: string}
+        state: {type: string, enum: [running, stopped, degraded, paused, unknown]}
+        health: {$ref: '#/components/schemas/HealthStatus'}
+    Capacity:
+      type: object
+      description: Medida opcional; si el hardware no la ofrece, available=false y los valores son null
+      required: [available]
+      properties:
+        available: {type: boolean}
+        value: {type: number, nullable: true}
+        unit: {type: string, nullable: true}
+    HostMetrics:
+      type: object
+      required: [collectedAt, uptimeSeconds, cpu, memory, disks, network, temperatures, power]
+      properties:
+        collectedAt: {type: string, format: date-time}
+        uptimeSeconds: {type: integer, format: int64}
+        loadAverage:
+          type: array
+          nullable: true
+          minItems: 3
+          maxItems: 3
+          items: {type: number}
+        cpu:
+          type: object
+          required: [usagePercent, cores]
+          properties:
+            usagePercent: {type: number}
+            cores: {type: integer}
+        memory:
+          type: object
+          required: [totalBytes, usedBytes]
+          properties:
+            totalBytes: {type: integer, format: int64}
+            usedBytes: {type: integer, format: int64}
+            swapUsedBytes: {type: integer, format: int64, nullable: true}
+        disks:
+          type: array
+          items:
+            type: object
+            required: [mount, totalBytes, usedBytes]
+            properties:
+              mount: {type: string, example: /}
+              totalBytes: {type: integer, format: int64}
+              usedBytes: {type: integer, format: int64}
+        network:
+          type: array
+          items:
+            type: object
+            required: [interface, rxBytesPerSec, txBytesPerSec]
+            properties:
+              interface: {type: string}
+              rxBytesPerSec: {type: number}
+              txBytesPerSec: {type: number}
+        temperatures:
+          type: object
+          required: [available]
+          properties:
+            available: {type: boolean}
+            sensors:
+              type: array
+              nullable: true
+              items:
+                type: object
+                required: [name, celsius]
+                properties:
+                  name: {type: string, example: cpu-package}
+                  celsius: {type: number}
+        power:
+          $ref: '#/components/schemas/Capacity'
+      example:
+        collectedAt: '2026-12-12T10:00:00Z'
+        uptimeSeconds: 864000
+        loadAverage: [0.4, 0.5, 0.6]
+        cpu: {usagePercent: 12.5, cores: 4}
+        memory: {totalBytes: 17179869184, usedBytes: 6442450944, swapUsedBytes: null}
+        disks: [{mount: /, totalBytes: 500107862016, usedBytes: 120000000000}]
+        network: [{interface: eth0, rxBytesPerSec: 1200, txBytesPerSec: 800}]
+        temperatures: {available: false, sensors: null}
+        power: {available: false, value: null, unit: null}
+    ContainerMetrics:
+      type: object
+      required: [service, container, cpuPercent, memoryBytes]
+      properties:
+        service: {type: string}
+        container: {type: string}
+        cpuPercent: {type: number}
+        memoryBytes: {type: integer, format: int64}
+        memoryLimitBytes: {type: integer, format: int64, nullable: true}
+        networkRxBytesPerSec: {type: number, nullable: true}
+        networkTxBytesPerSec: {type: number, nullable: true}
+    DeploymentMetrics:
+      type: object
+      required: [deploymentId, collectedAt, containers]
+      properties:
+        deploymentId: {type: string}
+        collectedAt: {type: string, format: date-time}
+        containers:
+          type: array
+          items: {$ref: '#/components/schemas/ContainerMetrics'}
+    MetricSeries:
+      type: object
+      required: [metric, from, to, step, points]
+      properties:
+        metric: {type: string}
+        unit: {type: string, nullable: true}
+        from: {type: string, format: date-time}
+        to: {type: string, format: date-time}
+        step: {type: integer}
+        available: {type: boolean, default: true}
+        points:
+          type: array
+          description: Pares [timestamp RFC 3339, valor]; valor null si hay hueco
+          items:
+            type: object
+            required: [t]
+            properties:
+              t: {type: string, format: date-time}
+              v: {type: number, nullable: true}
+    AlertSeverity:
+      type: string
+      enum: [info, warning, critical]
+    Alert:
+      type: object
+      required: [id, name, severity, status, startsAt]
+      properties:
+        id: {type: string}
+        name: {type: string, example: DiskAlmostFull}
+        severity: {$ref: '#/components/schemas/AlertSeverity'}
+        status: {type: string, enum: [firing, resolved]}
+        summary: {type: string, nullable: true}
+        deploymentId: {type: string, nullable: true}
+        labels: {type: object, additionalProperties: {type: string}}
+        startsAt: {type: string, format: date-time}
+        endsAt: {type: string, format: date-time, nullable: true}
+    AlertPage:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/Alert'}
+    AlertmanagerPayload:
+      type: object
+      required: [version, status, alerts]
+      properties:
+        version: {type: string, example: '4'}
+        status: {type: string, enum: [firing, resolved]}
+        receiver: {type: string}
+        groupKey: {type: string}
+        commonLabels: {type: object, additionalProperties: {type: string}}
+        commonAnnotations: {type: object, additionalProperties: {type: string}}
+        alerts:
+          type: array
+          items:
+            type: object
+            required: [status, labels, startsAt]
+            properties:
+              status: {type: string, enum: [firing, resolved]}
+              labels: {type: object, additionalProperties: {type: string}}
+              annotations: {type: object, additionalProperties: {type: string}}
+              startsAt: {type: string, format: date-time}
+              endsAt: {type: string, format: date-time}
+              fingerprint: {type: string}
+    NotificationChannelType:
+      type: string
+      enum: [ntfy, telegram, email, webhook]
+    NotificationChannelInput:
+      type: object
+      additionalProperties: false
+      required: [name, type, config]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 80}
+        type: {$ref: '#/components/schemas/NotificationChannelType'}
+        enabled: {type: boolean, default: true}
+        minSeverity: {$ref: '#/components/schemas/AlertSeverity'}
+        config:
+          type: object
+          description: 'ntfy {url,topic,token?}; telegram {botToken,chatId}; email {to,from?,smtpHost?}; webhook {url,secret?}. Los secretos son write-only.'
+          additionalProperties: true
+    NotificationChannelPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        name: {type: string, minLength: 1, maxLength: 80}
+        enabled: {type: boolean}
+        minSeverity: {$ref: '#/components/schemas/AlertSeverity'}
+        config: {type: object, additionalProperties: true}
+    NotificationChannel:
+      type: object
+      required: [id, name, type, enabled, minSeverity, config, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        type: {$ref: '#/components/schemas/NotificationChannelType'}
+        enabled: {type: boolean}
+        minSeverity: {$ref: '#/components/schemas/AlertSeverity'}
+        config:
+          type: object
+          description: Configuración con secretos sustituidos por '********'
+          additionalProperties: true
+        createdAt: {type: string, format: date-time}
+        lastTestAt: {type: string, format: date-time, nullable: true}
+        lastTestOk: {type: boolean, nullable: true}
+    NotificationTestResult:
+      type: object
+      required: [ok, testedAt]
+      properties:
+        ok: {type: boolean}
+        testedAt: {type: string, format: date-time}
+        detail: {type: string, nullable: true}
+    AuditEvent:
+      type: object
+      required: [id, occurredAt, actor, action, resource, result]
+      properties:
+        id: {type: string}
+        occurredAt: {type: string, format: date-time}
+        actor: {type: string}
+        actorType: {type: string, enum: [user, ci-token, system, alertmanager]}
+        action: {type: string, example: host.operation.docker-prune}
+        resource: {type: string}
+        result: {type: string, enum: [success, failure, denied]}
+        sourceIp: {type: string, nullable: true}
+        requestId: {type: string, nullable: true}
+        details: {type: object, additionalProperties: true, description: Sin secretos}
+    AuditPage:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/AuditEvent'}
+    HostOperationType:
+      type: string
+      enum: [docker-prune, reboot, shutdown, refresh-images, run-backup, restore-test]
+    HostOperationRequest:
+      type: object
+      additionalProperties: false
+      required: [operation, confirm, reauthPassword]
+      properties:
+        operation: {$ref: '#/components/schemas/HostOperationType'}
+        confirm:
+          type: string
+          description: Debe coincidir exactamente con operation
+        reauthPassword:
+          type: string
+          format: password
+          writeOnly: true
+          description: Contraseña del usuario actual (reautenticación)
+    HostOperation:
+      type: object
+      required: [id, operation, status, requestedBy, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        operation: {$ref: '#/components/schemas/HostOperationType'}
+        status: {type: string, enum: [queued, running, succeeded, failed]}
+        requestedBy: {type: string}
+        createdAt: {type: string, format: date-time}
+        finishedAt: {type: string, format: date-time, nullable: true}
+        output: {type: string, nullable: true, description: Resumen sin secretos}
+        error: {$ref: '#/components/schemas/Problem'}
+    BackupRunRequest:
+      type: object
+      additionalProperties: false
+      required: [confirm, reauthPassword]
+      properties:
+        confirm: {type: string, enum: [run-backup]}
+        reauthPassword: {type: string, format: password, writeOnly: true}
+    BackupStatus:
+      type: object
+      required: [configured, status]
+      properties:
+        configured: {type: boolean}
+        status: {type: string, enum: [ok, stale, failed, never, unknown]}
+        lastBackupAt: {type: string, format: date-time, nullable: true}
+        ageSeconds: {type: integer, format: int64, nullable: true}
+        sizeBytes: {type: integer, format: int64, nullable: true}
+        lastRestoreTestAt: {type: string, format: date-time, nullable: true}
+        lastOperationId: {type: string, format: uuid, nullable: true}
+    EnvironmentPermissions:
+      type: object
+      description: Rol efectivo por entorno; puede ser inferior al rol global
+      required: [pre, pro]
+      properties:
+        pre: {$ref: '#/components/schemas/Role'}
+        pro: {$ref: '#/components/schemas/Role'}
+    User:
+      type: object
+      required: [id, username, role, permissions, active]
+      properties:
+        id: {type: string, format: uuid}
+        username: {type: string}
+        role: {$ref: '#/components/schemas/Role'}
+        permissions: {$ref: '#/components/schemas/EnvironmentPermissions'}
+        active: {type: boolean}
+        createdAt: {type: string, format: date-time}
+        lastLoginAt: {type: string, format: date-time, nullable: true}
+      example:
+        id: 7d1f2a3b-0c4d-4e5f-8a9b-1c2d3e4f5a6b
+        username: ana
+        role: operator
+        permissions: {pre: operator, pro: viewer}
+        active: true
+    UserCreate:
+      type: object
+      additionalProperties: false
+      required: [username, password, role]
+      properties:
+        username: {type: string, pattern: '^[a-z0-9._-]{3,40}$'}
+        password: {type: string, format: password, writeOnly: true, minLength: 12}
+        role: {$ref: '#/components/schemas/Role'}
+        permissions: {$ref: '#/components/schemas/EnvironmentPermissions'}
+    UserPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        role: {$ref: '#/components/schemas/Role'}
+        permissions: {$ref: '#/components/schemas/EnvironmentPermissions'}
+        active: {type: boolean}
+        password: {type: string, format: password, writeOnly: true, minLength: 12}
+    UserPage:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/User'}
+    CiScope:
+      type: string
+      enum: ['release:pre', 'release:pro']
+    CiTokenCreate:
+      type: object
+      additionalProperties: false
+      required: [name, scopes]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 80}
+        scopes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/CiScope'}
+        expiresAt: {type: string, format: date-time, description: Obligatorio en la práctica; el servidor impone un máximo (p. ej. 1 año)}
+        deploymentIds:
+          type: array
+          description: Restringe a estos despliegues; ausente = todos los del scope
+          items: {type: string}
+    CiToken:
+      type: object
+      required: [id, name, scopes, createdAt, revoked]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        prefix: {type: string, description: Primeros caracteres para identificarlo}
+        scopes:
+          type: array
+          items: {$ref: '#/components/schemas/CiScope'}
+        deploymentIds:
+          type: array
+          items: {type: string}
+        createdBy: {type: string}
+        createdAt: {type: string, format: date-time}
+        expiresAt: {type: string, format: date-time, nullable: true}
+        lastUsedAt: {type: string, format: date-time, nullable: true}
+        revoked: {type: boolean}
+    CiTokenCreated:
+      allOf:
+        - $ref: '#/components/schemas/CiToken'
+        - type: object
+          required: [secret]
+          properties:
+            secret:
+              type: string
+              description: Valor del bearer token. Se devuelve una única vez.
+    Problem:
+      type: object
+      required: [type, title, status, detail]
+      properties:
+        type:
+          type: string
+          format: uri-reference
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+        instance:
+          type: string
+          format: uri-reference
+  responses:
+    OperationAccepted:
+      description: Operación aceptada o recuperada por idempotencia
+      headers:
+        Location:
+          description: URL de consulta de la operación
+          schema: {type: string, format: uri-reference}
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Operation'
+    Conflict:
+      description: Operación activa, estado incompatible, capacidad no soportada, recurso duplicado o Idempotency-Key reutilizada con otro cuerpo
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    BadRequest:
+      description: Cuerpo, parámetros o cabeceras inválidos
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unauthorized:
+      description: Sesión ausente o caducada
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: Permisos insuficientes o protección CSRF rechazada
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Aplicación, entorno u operación inexistente en ese despliegue
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unavailable:
+      description: Motor de administración temporalmente inaccesible
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'

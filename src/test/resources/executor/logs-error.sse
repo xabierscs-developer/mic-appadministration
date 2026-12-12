@@ -1,0 +1,5 @@
+data: {"ts":"2026-12-12T10:00:00.5Z","service":"app","stream":"stdout","line":"arrancando"}
+
+event: error
+data: {"error":"el stream de logs terminó con error"}
+
