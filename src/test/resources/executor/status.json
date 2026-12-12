@@ -1,0 +1,1 @@
+{"state":"running","services":[{"name":"web","state":"running","health":"healthy","image":"nginx:alpine","imageDigest":"sha256:15306c4d74667b1bc983f3683fd35331b2eceb1325c860df6905b568b3a0ebbb","startedAt":"2026-12-12T20:39:31.119938378Z","restarts":0}],"selfManaged":false,"components":{}}
