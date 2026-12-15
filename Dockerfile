@@ -13,6 +13,7 @@ RUN set -e; arch=$(uname -m); case "$arch" in x86_64) d=x86_64;; aarch64) d=aarc
 
 # Imagen final: solo JRE. Sin docker CLI, sin docker.sock; toda operación sobre contenedores va al servicio executor por HTTP.
 FROM eclipse-temurin:21-jre-noble
+RUN apt-get update && apt-get -y upgrade && rm -rf /var/lib/apt/lists/*
 RUN groupadd --system --gid 10001 appadmin \
     && useradd --system --uid 10001 --gid appadmin --no-create-home --shell /usr/sbin/nologin appadmin \
     && mkdir -p /var/lib/appadministration \
